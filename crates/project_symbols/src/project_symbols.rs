@@ -1,11 +1,13 @@
+use collections::HashMap;
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
     App, Context, DismissEvent, Entity, HighlightStyle, ParentElement, StyledText, Task, TaskExt,
     TextStyle, WeakEntity, Window, relative,
 };
+use language::Buffer;
 use ordered_float::OrderedFloat;
-use picker::{Picker, PickerDelegate};
+use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
 use project::{Project, Symbol, lsp_store::SymbolLocation};
 use settings::Settings;
 use std::{cmp::Reverse, sync::Arc};
@@ -25,8 +27,8 @@ pub fn init(cx: &mut App) {
                     let project = workspace.project().clone();
                     let handle = cx.entity().downgrade();
                     workspace.toggle_modal(window, cx, move |window, cx| {
-                        let delegate = ProjectSymbolsDelegate::new(handle, project);
-                        Picker::uniform_list(delegate, window, cx)
+                        let delegate = ProjectSymbolsDelegate::new(handle, project.clone());
+                        Picker::uniform_list_with_preview(delegate, project, window, cx)
                     })
                 },
             );
@@ -46,6 +48,9 @@ pub struct ProjectSymbolsDelegate {
     external_match_candidates: Vec<StringMatchCandidate>,
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
+    // Keyed by candidate id into `symbols`, so it must be cleared whenever
+    // `symbols` is replaced.
+    preview_buffers: HashMap<usize, Entity<Buffer>>,
 }
 
 impl ProjectSymbolsDelegate {
@@ -59,7 +64,38 @@ impl ProjectSymbolsDelegate {
             external_match_candidates: Default::default(),
             matches: Default::default(),
             show_worktree_root_name: false,
+            preview_buffers: Default::default(),
         }
+    }
+
+    fn preload_selected_preview(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(candidate_id) = self
+            .matches
+            .get(self.selected_match_index)
+            .map(|mat| mat.candidate_id)
+        else {
+            return;
+        };
+        if self.preview_buffers.contains_key(&candidate_id) {
+            return;
+        }
+        let Some(symbol) = self.symbols.get(candidate_id).cloned() else {
+            return;
+        };
+        let buffer = self
+            .project
+            .update(cx, |project, cx| project.open_buffer_for_symbol(&symbol, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(buffer) = buffer.await.log_err() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.delegate.preview_buffers.insert(candidate_id, buffer);
+                this.refresh_preview(window, cx);
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     // Note if you make changes to this, also change `agent_ui::completion_provider::search_symbols`
@@ -181,10 +217,30 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     fn set_selected_index(
         &mut self,
         ix: usize,
-        _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
     ) {
         self.selected_match_index = ix;
+        self.preload_selected_preview(window, cx);
+    }
+
+    fn try_get_preview_data_for_match(&self, cx: &App) -> Option<PreviewUpdate> {
+        let candidate_id = self.matches.get(self.selected_match_index)?.candidate_id;
+        let symbol = self.symbols.get(candidate_id)?;
+        let buffer = self.preview_buffers.get(&candidate_id)?;
+        let snapshot = buffer.read(cx).text_snapshot();
+        let start = snapshot.clip_point_utf16(symbol.range.start, Bias::Left);
+        let end = snapshot.clip_point_utf16(symbol.range.end, Bias::Left);
+        let anchor_range = snapshot.anchor_before(start)..snapshot.anchor_after(end);
+        let range =
+            snapshot.point_utf16_to_offset(start)..snapshot.point_utf16_to_offset(end);
+        Some(PreviewUpdate::from_buffer(
+            buffer.clone(),
+            MatchLocation {
+                anchor_range,
+                range,
+            },
+        ))
     }
 
     fn update_matches(
@@ -231,6 +287,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                     delegate.visible_match_candidates = visible_match_candidates;
                     delegate.external_match_candidates = external_match_candidates;
                     delegate.symbols = symbols;
+                    delegate.preview_buffers.clear();
                     delegate.filter(&query_filter, window, cx);
                 })
                 .log_err();

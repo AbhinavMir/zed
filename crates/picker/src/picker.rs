@@ -997,6 +997,16 @@ impl<D: PickerDelegate> Picker<D> {
         self.update_matches(query, window, cx);
     }
 
+    /// Re-query the delegate for preview data and push it to the preview pane,
+    /// for delegates whose preview data becomes available asynchronously.
+    pub fn refresh_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
+            && let Some(preview) = &mut self.preview
+        {
+            preview.update(update, window, cx);
+        }
+    }
+
     pub fn update_matches(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.update_matches_with_options(query, ScrollBehavior::RevealSelected, window, cx);
     }
